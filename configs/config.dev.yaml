@@ -1,0 +1,64 @@
+server:
+  db_path: "./data/monitor.db"
+  log_level: "debug"
+
+alert_channels:
+  - name: "Telegram"
+    telegram:
+      enabled: false
+      bot_token: "replace-with-your-telegram-bot-token"
+      chat_id: "123456789"
+      
+  - name: "RestAPI"
+    rest_api:
+      enabled: false
+      endpoint: "http://localhost:8080/webhook/alert"
+      method: "POST"
+      headers:
+        Authorization: "Bearer replace-with-your-webhook-token"
+          
+  - name: "Email"
+    email:
+      enabled: false
+      smtp_host: "smtp.example.com"
+      smtp_port: 587
+      username: "user"
+      password: "replace-with-your-smtp-password"
+      from: "alerts@example.com"
+      to:
+        - "oncall@example.com"
+
+defaults:
+  retry_initial_delay: "1s"
+  max_retries: 2
+  alert_cooldown: "1m"
+
+endpoints:
+  - name: "Example API"
+    url: "https://httpbin.org/status/200"
+    interval: "10s"
+    timeout: "5s"
+    expected_status: 200
+    alert_channels:
+      - name: "RestAPI"
+
+  - name: "Public STUN Server"
+    type: "coturn"
+    host: "stun.l.google.com"
+    port: 19302
+    transport: "udp"
+    interval: "30s"
+    timeout: "5s"
+    alert_channels:
+      - name: "RestAPI"
+
+  # SSH liveness check: TCP connect + valid SSH banner (no authentication).
+  # Uncomment and point at a real SSH host to enable.
+  # - name: "SSH Server"
+  #   type: "ssh"
+  #   host: "ssh.example.com"
+  #   port: 22
+  #   interval: "30s"
+  #   timeout: "5s"
+  #   alert_channels:
+  #     - name: "RestAPI"

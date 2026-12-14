@@ -1,0 +1,14 @@
+# Local runtime data
+app/data/
+data/*.db
+data/*.db-wal
+data/*.db-shm
+
+# Local deployment configuration
+configs/config.yaml
+
+# Go build artifacts
+*.exe
+*.test
+*.out
+/bin/

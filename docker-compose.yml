@@ -1,0 +1,16 @@
+services:
+  health-monitor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: health-monitor:latest
+    pull_policy: build
+    container_name: health-monitor-daemon
+    restart: unless-stopped
+    user: "1000:1000"
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./configs:/app/configs:ro
+      - ./data:/app/data
+    command: ["--config", "/app/configs/config.yaml"]
