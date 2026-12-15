@@ -17,13 +17,15 @@ import (
 
 // Engine manages concurrent endpoint polling and alert dispatching.
 type Engine struct {
-	cfg              *config.Config
-	db               *storage.DB
-	router           *notifier.Router
-	logger           *slog.Logger
-	metrics          *metrics.Registry
-	workerPool       int
-	networkAvailable func(context.Context, time.Duration) bool
+	cfg                  *config.Config
+	db                   *storage.DB
+	router               *notifier.Router
+	logger               *slog.Logger
+	metrics              *metrics.Registry
+	workerPool           int
+	networkAvailable     func(context.Context, time.Duration) bool
+	networkOutage        atomic.Bool
+	networkRetryInterval time.Duration
 
 	// Track in-flight checks per endpoint to avoid overlapping executions
 	inFlight sync.Map // map[string]*atomic.Bool
@@ -32,6 +34,7 @@ type Engine struct {
 	// producers before closing the jobs channel.
 	schedulerWG sync.WaitGroup
 	workerWG    sync.WaitGroup
+	networkWG   sync.WaitGroup
 }
 
 type checkJob struct {
@@ -54,13 +57,14 @@ func NewEngine(cfg *config.Config, db *storage.DB, router *notifier.Router, logg
 	}
 
 	return &Engine{
-		cfg:              cfg,
-		db:               db,
-		router:           router,
-		logger:           logger,
-		metrics:          metrics.New(),
-		workerPool:       workers,
-		networkAvailable: IsNetworkAvailable,
+		cfg:                  cfg,
+		db:                   db,
+		router:               router,
+		logger:               logger,
+		metrics:              metrics.New(),
+		workerPool:           workers,
+		networkAvailable:     IsNetworkAvailable,
+		networkRetryInterval: time.Minute,
 	}
 }
 
@@ -99,6 +103,7 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.schedulerWG.Wait()
 	close(jobs)
 	e.workerWG.Wait()
+	e.networkWG.Wait()
 	e.logger.Info("Poller engine stopped successfully")
 	return nil
 }
@@ -129,6 +134,11 @@ func (e *Engine) scheduleEndpoint(ctx context.Context, ep config.EndpointConfig,
 }
 
 func (e *Engine) tryEnqueue(ep config.EndpointConfig, jobs chan<- checkJob) {
+	if e.networkOutage.Load() {
+		e.logger.Debug("Network unavailable, skipping endpoint check", "endpoint", ep.Name)
+		return
+	}
+
 	val, ok := e.inFlight.Load(ep.Name)
 	if !ok {
 		return
@@ -179,22 +189,17 @@ func (e *Engine) runCheck(ctx context.Context, ep config.EndpointConfig) {
 }
 
 func (e *Engine) processCheck(ctx context.Context, ep config.EndpointConfig) {
+	if e.networkOutage.Load() {
+		e.logger.Debug("Network unavailable, skipping endpoint check",
+			"endpoint", ep.Name,
+			"url", ep.URL,
+		)
+		return
+	}
+
 	timeout := ep.GetTimeout()
 	if timeout <= 0 {
 		timeout = 10 * time.Second
-	}
-
-	networkCheck := e.networkAvailable
-	if networkCheck == nil {
-		networkCheck = IsNetworkAvailable
-	}
-	if !networkCheck(ctx, timeout) {
-		e.logger.Warn("Internet unavailable; skipping endpoint check",
-			"endpoint", ep.Name,
-			"url", ep.URL,
-			"network_probe", networkAvailabilityURL,
-		)
-		return
 	}
 
 	maxRetries := ep.GetMaxRetries(e.cfg.Defaults)
@@ -216,6 +221,27 @@ func (e *Engine) processCheck(ctx context.Context, ep config.EndpointConfig) {
 		maxRetries,
 		initialDelay,
 	)
+
+	if e.networkOutage.Load() {
+		return
+	}
+
+	if !result.IsHealthy {
+		networkCheck := e.networkAvailable
+		if networkCheck == nil {
+			networkCheck = IsNetworkAvailable
+		}
+		if !networkCheck(ctx, timeout) {
+			e.enterNetworkOutage(ctx, timeout)
+			e.logger.Warn("Internet unavailable; pausing endpoint checks",
+				"endpoint", ep.Name,
+				"url", ep.URL,
+				"network_probe", networkAvailabilityURL,
+				"retry_interval", e.networkRetryInterval,
+			)
+			return
+		}
+	}
 
 	e.metrics.RecordCheck(ep.Name, result.IsHealthy, time.Now().UTC())
 
@@ -331,4 +357,50 @@ func (e *Engine) processCheck(ctx context.Context, ep config.EndpointConfig) {
 	}
 
 	e.metrics.SetPendingDeliveries(ep.Name, pendingDeliveries)
+}
+
+func (e *Engine) enterNetworkOutage(ctx context.Context, timeout time.Duration) {
+	if !e.networkOutage.CompareAndSwap(false, true) {
+		return
+	}
+
+	interval := e.networkRetryInterval
+	if interval <= 0 {
+		interval = time.Minute
+	}
+
+	e.networkWG.Add(1)
+	go e.monitorNetwork(ctx, timeout, interval)
+}
+
+func (e *Engine) monitorNetwork(ctx context.Context, timeout, interval time.Duration) {
+	defer e.networkWG.Done()
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			networkCheck := e.networkAvailable
+			if networkCheck == nil {
+				networkCheck = IsNetworkAvailable
+			}
+			if !networkCheck(ctx, timeout) {
+				e.logger.Warn("Internet still unavailable; endpoint checks remain paused",
+					"network_probe", networkAvailabilityURL,
+					"retry_interval", interval,
+				)
+				continue
+			}
+
+			e.networkOutage.Store(false)
+			e.logger.Info("Internet available; resuming endpoint checks",
+				"network_probe", networkAvailabilityURL,
+			)
+			return
+		}
+	}
 }

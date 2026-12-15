@@ -217,6 +217,12 @@ no channel still owes a delivery.
 
 Performs the initial check and executes up to 3 retries with a 1-minute initial backoff delay upon failure before confirming an outage.
 
+Network availability is checked only after an endpoint probe fails. If the
+network probe fails, the engine enters a global outage state: it pauses all
+endpoint checks, does not change endpoint state or dispatch alerts, and probes
+network availability every minute. Once the probe succeeds, endpoint scheduling
+resumes normally.
+
 ```go
 package poller
 

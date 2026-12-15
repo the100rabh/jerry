@@ -23,8 +23,7 @@ type CheckResult struct {
 
 const networkAvailabilityURL = "https://google.com"
 
-// IsNetworkAvailable checks Google first so callers can avoid misleading
-// endpoint failures when the machine has no Internet connectivity.
+// IsNetworkAvailable checks Internet connectivity after an endpoint failure.
 func IsNetworkAvailable(ctx context.Context, timeout time.Duration) bool {
 	if timeout <= 0 {
 		timeout = 10 * time.Second

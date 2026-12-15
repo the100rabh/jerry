@@ -36,7 +36,7 @@ A production-grade, concurrent Go-based health monitoring daemon with declarativ
 - **Config Loader (`internal/config`)**: Parses YAML configuration and performs strict semantic validation.
 - **State Store (`internal/storage`)**: Uses pure-Go SQLite (`modernc.org/sqlite`) for persistent incident tracking, `DOWN`/`RESOLVED` transitions, and cooldown windows that prevent duplicate alerts.
 - **Poller Engine (`internal/poller`)**: Concurrently polls HTTP/HTTPS, Coturn STUN/TURN, and SSH endpoints via an asynchronous worker pool and ticker-based scheduling.
-- **Network Availability Gate**: Before each configured endpoint check, Jerry probes `https://google.com`. If that probe fails, the endpoint check is skipped and no `DOWN`/`RESOLVED` state or alert is generated while Internet connectivity is unavailable.
+- **Network Availability Gate**: Jerry probes `https://google.com` only after an endpoint check fails. If that probe fails, all endpoint checks pause and connectivity is retried every minute until it recovers; no `DOWN`/`RESOLVED` state or alert is generated during the outage.
 - **Retry & Backoff (`internal/poller/retry.go`, `checker.go`)**: Retries failed health checks using jittered exponential backoff before confirming an outage.
 - **Notifier Router (`internal/notifier`)**: Concurrently dispatches alerts to Telegram, REST Webhooks, and SMTP Email.
 - **Metrics (`internal/metrics`)**: Optional dependency-free Prometheus text endpoint for check results, endpoint health, pending deliveries, and per-channel alert outcomes.
@@ -425,14 +425,15 @@ Supported endpoint fields:
 
 ## Network Availability
 
-Jerry checks `https://google.com` before checking any configured endpoint. This
-first check uses the same endpoint timeout as the scheduled check. If Google
+Jerry checks `https://google.com` only when a configured endpoint check fails.
+This probe uses the same endpoint timeout as the scheduled check. If Google
 cannot be reached successfully, Jerry treats Internet connectivity as down:
 
-- no configured endpoint is contacted;
+- all configured endpoint checks are paused;
 - no endpoint state is changed;
 - no `DOWN` or `RESOLVED` alert is dispatched;
-- the next scheduled check retries the Google availability probe first.
+- the Google availability probe is retried every minute until it succeeds;
+- endpoint checks resume after connectivity recovers.
 
 This prevents a machine-wide network outage from being reported as an outage
 of every individual endpoint.

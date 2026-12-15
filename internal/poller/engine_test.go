@@ -52,13 +52,20 @@ func (r *recordingNotifier) snapshot() []notifier.Alert {
 	return result
 }
 
-func TestEngineSkipsEndpointWhenInternetUnavailable(t *testing.T) {
+func TestEnginePausesChecksWhenInternetUnavailable(t *testing.T) {
 	var endpointRequests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		endpointRequests.Add(1)
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer server.Close()
+
+	var otherEndpointRequests atomic.Int32
+	otherServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherEndpointRequests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer otherServer.Close()
 
 	tmpDir := t.TempDir()
 	db, err := storage.NewDB(filepath.Join(tmpDir, "network_test.db"))
@@ -72,11 +79,17 @@ func TestEngineSkipsEndpointWhenInternetUnavailable(t *testing.T) {
 	router.Register(recNotifier)
 
 	endpoint := config.EndpointConfig{
-		Name:           "Should Not Be Checked",
+		Name:           "Failing Endpoint",
 		URL:            server.URL,
 		Timeout:        "1s",
 		ExpectedStatus: http.StatusOK,
 		AlertChannels:  []config.EndpointAlertChannel{{Name: "TestChannel"}},
+	}
+	otherEndpoint := config.EndpointConfig{
+		Name:           "Paused Endpoint",
+		URL:            otherServer.URL,
+		Timeout:        "1s",
+		ExpectedStatus: http.StatusOK,
 	}
 	cfg := &config.Config{
 		AlertChannels: []config.AlertChannelConfig{{Name: "TestChannel"}},
@@ -89,12 +102,23 @@ func TestEngineSkipsEndpointWhenInternetUnavailable(t *testing.T) {
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	engine := NewEngine(cfg, db, router, logger)
+	engine.networkRetryInterval = time.Hour
 	engine.networkAvailable = func(context.Context, time.Duration) bool { return false }
 
-	engine.processCheck(context.Background(), endpoint)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		engine.networkWG.Wait()
+	}()
 
-	if endpointRequests.Load() != 0 {
-		t.Errorf("expected endpoint not to be requested, got %d requests", endpointRequests.Load())
+	engine.processCheck(ctx, endpoint)
+	engine.processCheck(ctx, otherEndpoint)
+
+	if endpointRequests.Load() != 1 {
+		t.Errorf("expected failing endpoint to be checked once, got %d requests", endpointRequests.Load())
+	}
+	if otherEndpointRequests.Load() != 0 {
+		t.Errorf("expected other endpoint checks to be paused, got %d requests", otherEndpointRequests.Load())
 	}
 	if recNotifier.count.Load() != 0 {
 		t.Errorf("expected no alert while internet is unavailable, got %d", recNotifier.count.Load())
@@ -105,6 +129,122 @@ func TestEngineSkipsEndpointWhenInternetUnavailable(t *testing.T) {
 	}
 	if state != nil {
 		t.Errorf("expected endpoint state to remain unchanged, got %+v", state)
+	}
+}
+
+func TestEngineRetriesNetworkAvailabilityEveryMinute(t *testing.T) {
+	var endpointRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		endpointRequests.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	tmpDir := t.TempDir()
+	db, err := storage.NewDB(filepath.Join(tmpDir, "network_retry_test.db"))
+	if err != nil {
+		t.Fatalf("failed to create db: %v", err)
+	}
+	defer db.Close()
+
+	endpoint := config.EndpointConfig{
+		Name:           "Network Retry",
+		URL:            server.URL,
+		Timeout:        "1s",
+		ExpectedStatus: http.StatusOK,
+	}
+	cfg := &config.Config{
+		Defaults: config.DefaultsConfig{
+			RetryInitialDelay: "1ms",
+			MaxRetries:        intPtr(0),
+			AlertCooldown:     "1h",
+		},
+	}
+
+	var networkProbes atomic.Int32
+	recovered := make(chan struct{})
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	engine := NewEngine(cfg, db, notifier.NewRouter(), logger)
+	if engine.networkRetryInterval != time.Minute {
+		t.Fatalf("expected network retry interval to be 1m, got %v", engine.networkRetryInterval)
+	}
+	engine.networkRetryInterval = 10 * time.Millisecond
+	engine.networkAvailable = func(context.Context, time.Duration) bool {
+		if networkProbes.Add(1) == 1 {
+			return false
+		}
+		select {
+		case <-recovered:
+		default:
+			close(recovered)
+		}
+		return true
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		engine.networkWG.Wait()
+	}()
+
+	engine.processCheck(ctx, endpoint)
+	if networkProbes.Load() != 1 {
+		t.Fatalf("expected initial network probe after endpoint failure, got %d", networkProbes.Load())
+	}
+
+	select {
+	case <-recovered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for network recovery")
+	}
+
+	if endpointRequests.Load() != 1 {
+		t.Errorf("expected endpoint checks to remain paused during outage, got %d requests", endpointRequests.Load())
+	}
+	if engine.networkOutage.Load() {
+		t.Error("expected network outage to clear after recovery")
+	}
+}
+
+func TestEngineChecksNetworkOnlyAfterEndpointFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	tmpDir := t.TempDir()
+	db, err := storage.NewDB(filepath.Join(tmpDir, "network_success_test.db"))
+	if err != nil {
+		t.Fatalf("failed to create db: %v", err)
+	}
+	defer db.Close()
+
+	endpoint := config.EndpointConfig{
+		Name:           "Healthy Endpoint",
+		URL:            server.URL,
+		Timeout:        "1s",
+		ExpectedStatus: http.StatusOK,
+	}
+	cfg := &config.Config{
+		Defaults: config.DefaultsConfig{
+			RetryInitialDelay: "1ms",
+			MaxRetries:        intPtr(0),
+			AlertCooldown:     "1h",
+		},
+	}
+
+	var networkProbes atomic.Int32
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	engine := NewEngine(cfg, db, notifier.NewRouter(), logger)
+	engine.networkAvailable = func(context.Context, time.Duration) bool {
+		networkProbes.Add(1)
+		return true
+	}
+
+	engine.processCheck(context.Background(), endpoint)
+
+	if networkProbes.Load() != 0 {
+		t.Errorf("expected no network probe for a healthy endpoint, got %d", networkProbes.Load())
 	}
 }
 
