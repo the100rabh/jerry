@@ -1,11 +1,11 @@
 services:
-  health-monitor:
+  jerry-health-monitor:
     build:
       context: .
       dockerfile: Dockerfile
-    image: health-monitor:latest
+    image: jerry-health-monitor:latest
     pull_policy: build
-    container_name: health-monitor-daemon
+    container_name: jerry-health-monitor-daemon
     restart: unless-stopped
     user: "1000:1000"
     security_opt:
